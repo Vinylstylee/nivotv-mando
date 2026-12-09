@@ -121,6 +121,8 @@
         <label class="opt"><input type="radio" name="type" value="radio"><span>Radio</span></label>
         <label class="opt"><input type="radio" name="type" value="music"><span>Música</span></label>
         <label class="opt"><input type="radio" name="type" value="video"><span>Videos</span></label>
+        <label class="opt"><input type="radio" name="type" value="web"><span>Web</span></label>
+        <label class="opt"><input type="radio" name="type" value="epg"><span>Guía EPG</span></label>
       </div>
       <button class="btn" id="send">Enviar al TV</button>
       <div id="msg"></div>
@@ -278,7 +280,7 @@
     if (!/^https?:\/\/\S{4,}$/i.test(url)) { say("msg", "El enlace debe empezar por http:// o https://", false); return; }
     $("send").disabled = true;
     say("msg", "Enviando…", true);
-    post({ t: "addlist", name: $("name").value.trim(), url: url, type: type }, function (ok) {
+    post(type === "epg" ? { t: "addepg", url: url } : { t: "addlist", name: $("name").value.trim(), url: url, type: type }, function (ok) {
       if (ok) { say("msg", "Enviado. Confirma en el TV…", true); setTimeout(function () { $("send").disabled = false; }, 4000); }
       else { $("send").disabled = false; }
     });
