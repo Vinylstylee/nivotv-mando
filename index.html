@@ -143,6 +143,9 @@
 (function () {
   // Mismo servicio que configura el TV en js/config.js (LINK_SERVER). Cambialo aqui si usas otro.
   var SERVER = "https://ntfy.sh";
+  // Abierta desde el PC (http://IP:8765/mando) usa la red local: sin internet, mas rapida y sin limites
+  var LAN = location.port === "8765";
+  if (LAN) { SERVER = location.origin + "/rc"; }
   var $ = function (id) { return document.getElementById(id); };
   var es = null, curTopic = "", helloTimer = null, gotState = false;
 
@@ -158,9 +161,9 @@
     xhr.open("POST", SERVER + "/" + topic(c), true);
     xhr.onload = function () {
       if (xhr.status >= 200 && xhr.status < 300) { if (cb) { cb(true); } }
-      else { state(xhr.status === 429 ? "Demasiados envíos seguidos; espera unos segundos" : "No se pudo enviar (" + xhr.status + ")", "err"); if (cb) { cb(false); } }
+      else { state(xhr.status === 429 ? "Demasiados envíos seguidos; espera unos segundos" : (xhr.status === 403 ? "El servicio ntfy.sh bloquea esta página (403). Abre el mando desde el PC: http://IP-DEL-PC:8765/mando" : "No se pudo enviar (" + xhr.status + ")"), "err"); if (cb) { cb(false); } }
     };
-    xhr.onerror = function () { state("Sin conexión", "err"); if (cb) { cb(false); } };
+    xhr.onerror = function () { state(LAN ? "No llega al PC. ¿Está encendido el programa de música/videos?" : "Sin conexión", "err"); if (cb) { cb(false); } };
     xhr.send(JSON.stringify(obj));
   }
 
@@ -182,13 +185,48 @@
     if (es) { es.close(); }
     curTopic = t;
     try { localStorage.setItem("nivotv.code", c); } catch (e) {}
+    if (LAN) { listenLan(t); return; }
     if (!window.EventSource) { state("Este navegador no recibe respuestas del TV", "err"); return; }
     es = new EventSource(SERVER + "/" + t + "/sse");
     es.onopen = function () { state("Conectando con el TV…"); hello(); };
     es.onerror = function () { state("Reconectando…"); };
     es.onmessage = function (e) {
-      var d, m;
-      try { d = JSON.parse(e.data); if (d.event !== "message") { return; } m = JSON.parse(d.message); } catch (x) { return; }
+      var d;
+      try { d = JSON.parse(e.data); } catch (x) { return; }
+      onTv(d);
+    };
+  }
+
+  // red local: se consulta el PC cada 0,7 s (el ayudante guarda los mensajes unos minutos)
+  var lanTimer = null, lanLast = "", lanBusy = false;
+  function listenLan(t) {
+    clearInterval(lanTimer); lanLast = ""; es = { close: function () { clearInterval(lanTimer); } };
+    function tick() {
+      if (lanBusy) { return; }
+      lanBusy = true;
+      var x = new XMLHttpRequest();
+      x.open("GET", SERVER + "/" + t + "/json?poll=1&since=" + (lanLast || "3s"), true);
+      x.timeout = 4000;
+      x.onload = function () {
+        lanBusy = false;
+        if (x.status !== 200) { state("El PC no responde (" + x.status + ")", "err"); return; }
+        x.responseText.split("\n").forEach(function (ln) {
+          var d; if (!ln) { return; }
+          try { d = JSON.parse(ln); } catch (e) { return; }
+          lanLast = d.id; onTv(d);
+        });
+      };
+      x.onerror = x.ontimeout = function () { lanBusy = false; state("No llega al PC. ¿Está encendido el programa de música/videos?", "err"); };
+      x.send();
+    }
+    state("Conectando con el TV…"); hello();
+    lanTimer = setInterval(tick, 700);
+    var hl = setInterval(function () { if (gotState || curTopic !== t) { clearInterval(hl); return; } post({ t: "hello" }); }, 4000);
+  }
+
+  function onTv(d) {
+      var m;
+      try { if (d.event !== "message") { return; } m = JSON.parse(d.message); } catch (x) { return; }
       if (!m || m.from !== "tv") { return; }
       if (m.t === "state") {
         gotState = true;
@@ -200,7 +238,6 @@
       } else if (m.t === "results") {
         showResults(m);
       }
-    };
   }
 
   $("code").addEventListener("input", function () { $("code").value = code(); if (code().length === 6) { listen(); } });
@@ -261,7 +298,7 @@
   $("q").addEventListener("keydown", function (e) { if (e.keyCode === 13) { search(); } });
 
   var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) { $("mic").style.display = "none"; }
+  if (!SR || (LAN && !window.isSecureContext)) { $("mic").style.display = "none"; }
   else {
     $("mic").addEventListener("click", function () {
       var r = new SR(), mic = $("mic");
