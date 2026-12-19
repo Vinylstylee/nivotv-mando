@@ -145,6 +145,15 @@
   var SERVER = "https://ntfy.sh";
   // Abierta desde el PC (http://IP:8765/mando) usa la red local: sin internet, mas rapida y sin limites
   var LAN = location.port === "8765";
+  // PubNub (sin PC): el QR del TV trae  #CODIGO~clavePublicar~claveSuscribir  (se recuerda en el celular)
+  var PN = null, lastErr = 0;
+  (function () {
+    var m = /^#([A-Za-z0-9]{6})~([\w-]+)~([\w-]+)$/.exec(location.hash || "");
+    try {
+      if (m) { PN = { pub: m[2], sub: m[3] }; localStorage.setItem("nivotv.pn", JSON.stringify(PN)); }
+      else if (!LAN && localStorage.getItem("nivotv.pn")) { PN = JSON.parse(localStorage.getItem("nivotv.pn")); }
+    } catch (e) {}
+  }());
   if (LAN) { SERVER = location.origin + "/rc"; }
   var $ = function (id) { return document.getElementById(id); };
   var es = null, curTopic = "", helloTimer = null, gotState = false;
@@ -158,12 +167,22 @@
     var c = code();
     if (c.length !== 6) { state("Escribe el código de 6 caracteres del TV", "err"); if (cb) { cb(false); } return; }
     var xhr = new XMLHttpRequest();
+    if (PN && !LAN) {
+      xhr.open("GET", "https://ps.pndsn.com/publish/" + PN.pub + "/" + PN.sub + "/0/" + topic(c) + "/0/" + encodeURIComponent(JSON.stringify(obj)) + "?uuid=nivotv-phone", true);
+      xhr.onload = function () {
+        if (xhr.status === 200) { if (cb) { cb(true); } }
+        else { lastErr = new Date().getTime(); state("PubNub rechazó el envío (" + xhr.status + "). Revisa las claves en config.js del TV", "err"); if (cb) { cb(false); } }
+      };
+      xhr.onerror = function () { lastErr = new Date().getTime(); state("Sin conexión con PubNub", "err"); if (cb) { cb(false); } };
+      xhr.send();
+      return;
+    }
     xhr.open("POST", SERVER + "/" + topic(c), true);
     xhr.onload = function () {
       if (xhr.status >= 200 && xhr.status < 300) { if (cb) { cb(true); } }
-      else { state(xhr.status === 429 ? "Demasiados envíos seguidos; espera unos segundos" : (xhr.status === 403 ? "El servicio ntfy.sh bloquea esta página (403). Abre el mando desde el PC: http://IP-DEL-PC:8765/mando" : "No se pudo enviar (" + xhr.status + ")"), "err"); if (cb) { cb(false); } }
+      else { state(xhr.status === 429 ? "Demasiados envíos seguidos; espera unos segundos" : (xhr.status === 403 ? "El servicio ntfy.sh bloquea esta página (403). Abre el mando desde el PC: http://IP-DEL-PC:8765/mando" : "No se pudo enviar (" + xhr.status + ")"), "err"); lastErr = new Date().getTime(); if (cb) { cb(false); } }
     };
-    xhr.onerror = function () { state(LAN ? "No llega al PC. ¿Está encendido el programa de música/videos?" : "Sin conexión", "err"); if (cb) { cb(false); } };
+    xhr.onerror = function () { lastErr = new Date().getTime(); state(LAN ? "No llega al PC. ¿Está encendido el programa de música/videos?" : "No se pudo enviar: ntfy.sh bloquea páginas de otros sitios (o no hay internet). Usa PubNub o el PC (ver LEEME)", "err"); if (cb) { cb(false); } };
     xhr.send(JSON.stringify(obj));
   }
 
@@ -173,7 +192,7 @@
     clearTimeout(helloTimer);
     post({ t: "hello" });
     helloTimer = setTimeout(function () {
-      if (!gotState) { state("El TV no responde. ¿Está activado «Control remoto» en Ajustes del TV?", "err"); }
+      if (!gotState && new Date().getTime() - lastErr > 7000) { state("El TV no responde. ¿Está activado «Control remoto» en Ajustes del TV?", "err"); }
     }, 5000);
   }
 
@@ -186,6 +205,7 @@
     curTopic = t;
     try { localStorage.setItem("nivotv.code", c); } catch (e) {}
     if (LAN) { listenLan(t); return; }
+    if (PN) { listenPn(t); return; }
     if (!window.EventSource) { state("Este navegador no recibe respuestas del TV", "err"); return; }
     es = new EventSource(SERVER + "/" + t + "/sse");
     es.onopen = function () { state("Conectando con el TV…"); hello(); };
@@ -224,6 +244,37 @@
     var hl = setInterval(function () { if (gotState || curTopic !== t) { clearInterval(hl); return; } post({ t: "hello" }); }, 4000);
   }
 
+  // PubNub: escucha larga (la peticion espera hasta que llega algo)
+  var pnSess = 0;
+  function listenPn(t) {
+    var sess = ++pnSess, tt = "0";
+    es = { close: function () { pnSess++; } };
+    state("Conectando con el TV…");
+    function loop() {
+      if (sess !== pnSess) { return; }
+      var x = new XMLHttpRequest(), first = tt === "0";
+      x.open("GET", "https://ps.pndsn.com/subscribe/" + PN.sub + "/" + t + "/0/" + tt + "?uuid=nivotv-phone", true);
+      x.timeout = 330000;
+      x.onload = function () {
+        var d, i;
+        if (sess !== pnSess) { return; }
+        if (x.status !== 200) { lastErr = new Date().getTime(); state("PubNub no responde (" + x.status + ")", "err"); setTimeout(loop, 4000); return; }
+        try { d = JSON.parse(x.responseText); } catch (e) { d = null; }
+        if (d && d.length > 1) {
+          tt = String(d[1]);
+          if (first) { hello(); }
+          else { for (i = 0; i < (d[0] || []).length; i++) { onTv({ event: "message", message: typeof d[0][i] === "string" ? d[0][i] : JSON.stringify(d[0][i]) }); } }
+        }
+        loop();
+      };
+      x.onerror = function () { lastErr = new Date().getTime(); state("Sin conexión con PubNub", "err"); setTimeout(loop, 4000); };
+      x.ontimeout = loop;
+      x.send();
+    }
+    loop();
+    var hl = setInterval(function () { if (gotState || sess !== pnSess) { clearInterval(hl); return; } post({ t: "hello" }); }, 5000);
+  }
+
   function onTv(d) {
       var m;
       try { if (d.event !== "message") { return; } m = JSON.parse(d.message); } catch (x) { return; }
@@ -241,7 +292,7 @@
   }
 
   $("code").addEventListener("input", function () { $("code").value = code(); if (code().length === 6) { listen(); } });
-  var h = (location.hash || "").replace("#", "");
+  var h = (location.hash || "").replace("#", "").split("~")[0];
   if (/^[A-Za-z0-9]{6}$/.test(h)) { $("code").value = h.toUpperCase(); }
   else { try { $("code").value = localStorage.getItem("nivotv.code") || ""; } catch (e) {} }
   listen();
